@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tarfile
 import threading
 import time
 import urllib.error
@@ -60,11 +61,30 @@ def sizes_mb(cfg: engine.Settings, backend: str) -> dict:
     }
 
 
+# llama.cpp release files: Windows zips and Linux (Ubuntu) tarballs
+PLATFORM = "win" if engine.WINDOWS else "ubuntu"
+ARCHIVE = ".zip" if engine.WINDOWS else ".tar.gz"
+
+
+def _linux_gpu_vendors() -> set:
+    """PCI vendor ids of the display adapters (0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel)."""
+    vendors = set()
+    for f in Path("/sys/class/drm").glob("card*/device/vendor"):
+        try:
+            vendors.add(f.read_text().strip().lower())
+        except OSError:
+            pass
+    return vendors
+
+
 def recommended_backend() -> str:
     if engine.detect_nvidia():
         return "cuda"
-    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-    return "vulkan" if (system32 / "vulkan-1.dll").exists() else "cpu"
+    if engine.WINDOWS:
+        system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        return "vulkan" if (system32 / "vulkan-1.dll").exists() else "cpu"
+    # Linux often has a software-only Vulkan driver: Vulkan only with a real AMD/Intel GPU
+    return "vulkan" if _linux_gpu_vendors() & {"0x1002", "0x8086"} else "cpu"
 
 
 def hardware_summary() -> str:
@@ -135,13 +155,14 @@ def _pick_engine_assets(backend: str) -> tuple:
         releases = json.loads(r.read())
     for rel in releases:
         assets = {a["name"]: a for a in rel.get("assets", [])}
-        if not any(n.endswith("-bin-win-cpu-x64.zip") for n in assets):
+        cpu_suffix = "-bin-win-cpu-x64.zip" if engine.WINDOWS else "-bin-ubuntu-x64.tar.gz"
+        if not any(n.startswith("llama-") and n.endswith(cpu_suffix) for n in assets):
             continue  # release still being published
         picked = []
         if backend == "cuda":
             cuda = sorted(
                 (tuple(int(x) for x in n.split("-cuda-")[1].split("-x64")[0].split(".")), n)
-                for n in assets if n.startswith("llama-") and "-bin-win-cuda-" in n and n.endswith("-x64.zip")
+                for n in assets if n.startswith("llama-") and f"-bin-{PLATFORM}-cuda-" in n and n.endswith("-x64" + ARCHIVE)
             )
             if not cuda:
                 continue
@@ -149,11 +170,16 @@ def _pick_engine_assets(backend: str) -> tuple:
             # the newest CUDA runtime needs a recent driver; older drivers get the older one
             ver, name = cuda[-1] if (gpu and gpu["driver"] >= 580) else cuda[0]
             picked.append(name)
-            runtime = f"cudart-llama-bin-win-cuda-{'.'.join(map(str, ver))}-x64.zip"
-            if runtime in assets:
+            # the CUDA runtime libraries come in a separate file
+            v = ".".join(map(str, ver))
+            runtime = next((n for n in assets if n.startswith("cudart-") and
+                            n.endswith(f"-bin-{PLATFORM}-cuda-{v}-x64{ARCHIVE}")), None)
+            if runtime:
                 picked.append(runtime)
         else:
-            name = next((n for n in assets if n.startswith("llama-") and n.endswith(f"-bin-win-{backend}-x64.zip")), None)
+            kind = "" if (backend == "cpu" and not engine.WINDOWS) else f"{backend}-"
+            name = next((n for n in assets if n.startswith("llama-") and
+                         n.endswith(f"-bin-{PLATFORM}-{kind}x64{ARCHIVE}")), None)
             if not name:
                 continue
             picked.append(name)
@@ -184,18 +210,52 @@ def install_engine(backend: str, progress: Progress, cancel: threading.Event,
             z.unlink(missing_ok=True)
             raise RuntimeError("The AI engine download was incomplete. Please try again.")
         status("Unpacking the AI engine…")
-        with zipfile.ZipFile(z) as zf:
-            zf.extractall(staging)
+        _unpack(z, staging)
         z.unlink(missing_ok=True)
-    exe = next(staging.rglob("llama-server.exe"), None)
-    if not exe:
+    exe_name = f"llama-server{engine.EXE}"
+    if not (staging / exe_name).is_file():
         raise RuntimeError("The downloaded AI engine package looks broken. Please try again.")
-    if exe.parent != staging:  # some releases put the files in a sub-folder
-        for f in exe.parent.iterdir():
-            shutil.move(str(f), str(staging / f.name))
+    if not engine.WINDOWS:
+        os.chmod(staging / exe_name, 0o755)
+        engine.provide_engine_libs(staging)
     shutil.rmtree(engine.RUNTIME_DIR, ignore_errors=True)
     os.replace(staging, engine.RUNTIME_DIR)
-    return engine.RUNTIME_DIR / "llama-server.exe"
+    return engine.RUNTIME_DIR / exe_name
+
+
+def _unpack(archive: Path, dest: Path) -> None:
+    """Unpack a zip or tar.gz into dest. A single top-level folder in the archive is
+    flattened, so the files of several archives end up side by side."""
+    tmp = dest.with_name(dest.name + ".tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    try:
+        if archive.name.endswith(".zip"):
+            with zipfile.ZipFile(archive) as zf:
+                zf.extractall(tmp)
+        else:
+            with tarfile.open(archive) as tf:
+                try:
+                    tf.extractall(tmp, filter="data")   # keeps the execute permission, refuses unsafe paths
+                except TypeError:                       # Python without extraction filters
+                    tf.extractall(tmp)
+        root = tmp
+        while True:
+            entries = list(root.iterdir())
+            if len(entries) == 1 and entries[0].is_dir() and not entries[0].is_symlink():
+                root = entries[0]
+            else:
+                break
+        for f in entries:
+            target = dest / f.name
+            if target.is_dir() and f.is_dir() and not f.is_symlink():
+                shutil.copytree(f, target, symlinks=True, dirs_exist_ok=True)
+            else:
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                shutil.move(str(f), str(target))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def install_model_file(name: str, label: str, progress: Progress, cancel: threading.Event) -> Path:

@@ -16,8 +16,8 @@ import time
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPalette, QPixmap
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel,
@@ -124,6 +124,20 @@ def hline() -> QFrame:
     f.setFrameShape(QFrame.NoFrame)
     f.setFixedHeight(1)
     return f
+
+
+def open_path(path) -> None:
+    """Open a file or folder with the system's default application."""
+    path = str(path)
+    if engine.WINDOWS:
+        os.startfile(path)
+        return
+    # a frozen build must not pass its own bundled libraries on to the file manager
+    try:
+        subprocess.Popen(["xdg-open", path], env=engine.child_env(), stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
 
 def fmt_time(sec: float) -> str:
@@ -466,7 +480,7 @@ class SettingsDialog(QDialog):
                      "start again. Analysing more photos at once is faster but needs more graphics memory.",
                      "hint", True)
 
-        self.server = PathEdit(cfg.llama_server, "llama-server (llama-server.exe);;All files (*)")
+        self.server = PathEdit(cfg.llama_server, f"llama-server (llama-server{engine.EXE});;All files (*)")
         self.model = PathEdit(cfg.model, "GGUF models (*.gguf);;All files (*)")
         self.mmproj = PathEdit(cfg.mmproj, "GGUF models (*.gguf);;All files (*)")
         self.adv = QWidget()
@@ -484,7 +498,7 @@ class SettingsDialog(QDialog):
         row = QHBoxLayout()
         b_data = QPushButton("Open data folder")
         b_data.clicked.connect(lambda: (engine.DATA_DIR.mkdir(parents=True, exist_ok=True),
-                                        os.startfile(str(engine.DATA_DIR))))
+                                        open_path(engine.DATA_DIR)))
         b_about = QPushButton("About")
         b_about.clicked.connect(self._about)
         b_comp = QPushButton("AI components…")
@@ -755,6 +769,7 @@ class Main(QMainWindow):
         self.t_start = 0.0
         self.last_error = ""
         self.last_state = None
+        self.failed = ""            # why the last search could not run
         self.pending = []           # results waiting to be drawn (in batches)
         self.search_terms = []      # the separate things the current search asks for
         self.cat_counts = []        # photos found for each of them
@@ -788,9 +803,10 @@ class Main(QMainWindow):
         self.query = QComboBox()
         self.query.setEditable(True)
         self.query.setInsertPolicy(QComboBox.NoInsert)
-        self.query.lineEdit().setPlaceholderText("one or more things, separated by commas")
+        self.query.lineEdit().setPlaceholderText("one or more things in English, separated by commas")
         self.query.lineEdit().returnPressed.connect(self.start)
-        self.query.setToolTip("Describe it in your own words, in English (it works best).\n\n"
+        self.query.setToolTip("Describe it in your own words. English is recommended: the AI model is\n"
+                              "small and efficient, and English is what it understands best.\n\n"
                               "Several things at once: separate them with commas.\n"
                               "    dogs, cats, horses   →   photos showing any of them\n\n"
                               "Specific photos: describe them in more detail.\n"
@@ -1070,6 +1086,7 @@ class Main(QMainWindow):
         self.total = self.done = self.errors = self.new_done = 0
         self.t_start = 0.0
         self.last_error = ""
+        self.failed = ""
         self.bar.setRange(0, 0)  # busy until the total is known
         self._update_count()
 
@@ -1281,7 +1298,9 @@ class Main(QMainWindow):
         self.b_discard.setEnabled(sel > 0)
 
     def _on_failed(self, msg: str):
-        QMessageBox.warning(self, APP, msg)
+        self.failed = msg
+        if "--selftest" not in sys.argv:
+            QMessageBox.warning(self, APP, msg)
 
     def _on_finished(self):
         t, self.worker = self.worker, None
@@ -1294,7 +1313,9 @@ class Main(QMainWindow):
         self.bar.setRange(0, max(self.total, 1))
         self.bar.setValue(self.done if self.total else 0)
         n = self.grid.count()
-        if self.total:
+        if self.failed:
+            self.status.setText("The search could not run: " + self.failed.split("\n")[0])
+        elif self.total:
             msg = (f"Search stopped: {self.done:,} of {self.total:,} photos checked, {n:,} found.\n"
                    "Start it again to continue from here." if stopped else
                    f"Search complete: {self.total:,} photos checked, {n:,} found.")
@@ -1328,12 +1349,15 @@ class Main(QMainWindow):
 
     def open_item(self, item):
         try:
-            os.startfile(str(engine.extract_to_temp(item)))
+            open_path(engine.extract_to_temp(item))
         except Exception as e:
             self.status.setText(f"Could not open {item.name}: {e}")
 
     def reveal(self, item):
-        subprocess.Popen(["explorer", "/select,", os.path.normpath(item.source)])
+        if engine.WINDOWS:
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(item.source)])
+        else:  # file managers cannot all select a file: open its folder
+            open_path(Path(item.source).parent)
 
     def discard_selected(self):
         sel = self.grid.selectedItems()
@@ -1388,7 +1412,7 @@ class Main(QMainWindow):
         box.addButton("Close", QMessageBox.AcceptRole)
         box.exec()
         if box.clickedButton() is open_btn:
-            os.startfile(dest)
+            open_path(dest)
 
     # ---------- misc ----------
     def _apply_zoom(self, s: int):
@@ -1417,6 +1441,7 @@ def make_app() -> QApplication:
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     app.setApplicationVersion(engine.__version__)
+    app.setDesktopFileName("photoseek")   # Linux: matches photoseek.desktop (taskbar icon)
     app.setStyle("Fusion")
     pal = QPalette()
     pal.setColor(QPalette.Window, QColor("#16181d"))
@@ -1430,7 +1455,7 @@ def make_app() -> QApplication:
     pal.setColor(QPalette.PlaceholderText, QColor("#5d6472"))
     app.setPalette(pal)
     app.setStyleSheet(STYLE)
-    icon = engine.RES_DIR / "icon.ico"
+    icon = engine.RES_DIR / ("icon.ico" if engine.WINDOWS else "icon.png")
     if icon.exists():
         app.setWindowIcon(QIcon(str(icon)))
     return app
@@ -1471,6 +1496,7 @@ def _selftest(app, win, args) -> None:
             app.processEvents()
             time.sleep(0.01)
         out.update(total=win.total, checked=win.done, found=win.grid.count(), errors=win.errors,
+                   failed=win.failed,
                    status=win.status.text(), last_error=win.last_error,
                    categories=dict(zip(win.search_terms, win.cat_counts)))
         win.grab().save(str(engine.DATA_DIR / "selftest.png"))
@@ -1480,8 +1506,30 @@ def _selftest(app, win, args) -> None:
     (engine.DATA_DIR / "selftest.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
 
 
+def _install_components(args) -> None:
+    """photoseek --install-components [cuda|vulkan|cpu]: downloads the AI components without
+    the window (for terminals, servers and testing). Without a choice, the recommended one."""
+    cfg = engine.load_settings()
+    backend = args[0] if args and args[0] in components.BACKEND_LABEL else components.recommended_backend()
+    print(f"{APP} {engine.__version__}: {components.hardware_summary()}; engine build: {backend}", flush=True)
+    last = [0.0, ""]
+
+    def progress(name, done, total):
+        if time.time() - last[0] > 2 or done == total:
+            last[0] = time.time()
+            print(f"  {name}: {fmt_size(done)}" + (f" of {fmt_size(total)}" if total else ""), flush=True)
+
+    try:
+        components.install_missing(cfg, backend, progress, threading.Event(), lambda s: print(s, flush=True))
+    except Exception as e:
+        print(f"Failed: {e}", file=sys.stderr)
+        sys.exit(1)
+    print("Ready." if cfg.ready() else "Something is still missing.", flush=True)
+    sys.exit(0 if cfg.ready() else 1)
+
+
 def main() -> None:
-    if os.name == "nt":  # own taskbar icon instead of the Python one
+    if engine.WINDOWS:  # own taskbar icon instead of the Python one
         try:
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PhotoSeek.App")
@@ -1489,6 +1537,9 @@ def main() -> None:
             main.mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "PhotoSeekAppMutex")
         except Exception:
             pass
+    if "--install-components" in sys.argv:
+        _install_components(sys.argv[sys.argv.index("--install-components") + 1:])
+        return
     sys.excepthook = _excepthook
     app = make_app()
     win = Main()

@@ -7,6 +7,7 @@ No Qt dependency: the user interface lives in photoseek.py.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import ctypes
 import hashlib
@@ -39,6 +40,8 @@ APP_NAME = "PhotoSeek"
 __version__ = "1.5.0"
 
 FROZEN = getattr(sys, "frozen", False)
+WINDOWS = os.name == "nt"
+EXE = ".exe" if WINDOWS else ""
 # bundled resources (icon): next to the sources, or inside the PyInstaller bundle
 RES_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "assets"
 
@@ -47,7 +50,10 @@ def _data_dir() -> Path:
     override = os.environ.get("PHOTOSEEK_DATA")
     if override:
         return Path(override)
-    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    if WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
     return Path(base) / APP_NAME
 
 
@@ -59,6 +65,7 @@ MODELS_DIR = DATA_DIR / "models"
 DOWNLOAD_DIR = DATA_DIR / "downloads"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 SERVER_LOG = DATA_DIR / "llama-server.log"
+SERVER_PID = DATA_DIR / "llama-server.pid"   # Linux: lets the next start clean up after a crash
 APP_LOG = DATA_DIR / "photoseek.log"
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".bmp", ".tif", ".tiff", ".gif"}
@@ -75,6 +82,23 @@ RETIRED = (MODELS_DIR / "jev-multimodal-qwen3.5-4b", DATA_DIR / "runtime" / "cud
            MODELS_DIR / "siglip2-base-patch16-224", DATA_DIR / "index") + OLD_MODEL
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def child_env(extra_lib_dir: Optional[Path] = None) -> dict:
+    """Environment for programs started by PhotoSeek. A frozen Linux build points
+    LD_LIBRARY_PATH at its own libraries; other programs must not inherit that."""
+    env = dict(os.environ)
+    if WINDOWS:
+        return env
+    if FROZEN:
+        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if orig is None:
+            env.pop("LD_LIBRARY_PATH", None)
+        else:
+            env["LD_LIBRARY_PATH"] = orig
+    if extra_lib_dir:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(p for p in (str(extra_lib_dir), env.get("LD_LIBRARY_PATH")) if p)
+    return env
 
 
 # ----------------------------- Settings -----------------------------
@@ -102,7 +126,7 @@ class Settings:
         if self.model and Path(self.model) == OLD_MODEL[0]:
             self.model = self.mmproj = ""
         if not self.llama_server:
-            self.llama_server = str(RUNTIME_DIR / "llama-server.exe")
+            self.llama_server = str(RUNTIME_DIR / f"llama-server{EXE}")
         if not self.model:
             self.model = str(MODELS_DIR / MODEL_NAME)
         if not self.mmproj:
@@ -393,10 +417,15 @@ def detect_nvidia() -> Optional[dict]:
 
 
 def _query_nvidia() -> Optional[dict]:
+    smi = shutil.which("nvidia-smi")
+    if not smi and not WINDOWS and Path("/usr/lib/wsl/lib/nvidia-smi").exists():
+        smi = "/usr/lib/wsl/lib/nvidia-smi"   # Windows Subsystem for Linux
+    if not smi:
+        return None
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW,
+            [smi, "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW, env=child_env(),
         ).stdout.strip().splitlines()
         name, driver, mem = [x.strip() for x in out[0].split(",")]
         return {"name": name, "driver": int(driver.split(".")[0]), "vram_mb": int(mem)}
@@ -450,6 +479,65 @@ def _kill_on_close_job():
         return None
 
 
+# Libraries the official Linux llama.cpp build expects from the system. Distributions that
+# moved to a newer version no longer have them: the copies bundled with PhotoSeek are used.
+ENGINE_SYSTEM_LIBS = ("libssl.so.3", "libcrypto.so.3")
+
+
+def _system_has_lib(name: str) -> bool:
+    try:
+        out = subprocess.run(["/sbin/ldconfig", "-p"], capture_output=True, text=True, timeout=10,
+                             env=child_env()).stdout
+        return f"{name} " in out
+    except (OSError, subprocess.SubprocessError):
+        return any(Path(d, name).exists() for d in ("/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+                                                     "/usr/lib64", "/usr/lib"))
+
+
+def provide_engine_libs(engine_dir: Path) -> None:
+    """Linux: copy the bundled libraries the engine needs and the system lacks next to the engine."""
+    bundle = getattr(sys, "_MEIPASS", None)
+    if WINDOWS or not bundle:
+        return
+    for name in ENGINE_SYSTEM_LIBS:
+        src, dst = Path(bundle, name), engine_dir / name
+        if src.exists() and not dst.exists() and not _system_has_lib(name):
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                pass
+
+
+def _engine_error(log: Path) -> str:
+    """A plain explanation of why the engine stopped, from the end of its log."""
+    try:
+        tail = log.read_text(encoding="utf-8", errors="replace")[-4000:]
+    except OSError:
+        tail = ""
+    lib = re.search(r"error while loading shared libraries: ([^:\s]+)", tail)
+    if lib:
+        return (f"The AI engine could not start: this system is missing the library {lib.group(1)}.\n\n"
+                "Try “AI components…” in Settings to download the engine again, or choose another "
+                f"engine build there.\n\nDetails: {log}")
+    last = next((l.strip() for l in reversed(tail.splitlines()) if l.strip()), "")
+    return ("The AI engine could not start. Your graphics card may not have enough free memory, "
+            "or its driver may need an update."
+            + (f"\n\nLast message from the engine:\n{last[-300:]}" if last else "")
+            + f"\n\nDetails: {log}")
+
+
+def _kill_leftover_server() -> None:
+    """Linux: an engine left running by a PhotoSeek that crashed is stopped at the next start."""
+    try:
+        pid = int(SERVER_PID.read_text())
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0]
+        if Path(os.fsdecode(cmdline)).name == "llama-server":
+            os.kill(pid, 15)
+    except (OSError, ValueError):
+        pass
+    SERVER_PID.unlink(missing_ok=True)
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -465,7 +553,10 @@ class Server:
         self.port = 0
         self.parallel = 1
         self._log = None
-        self._job = _kill_on_close_job() if os.name == "nt" else None
+        self._job = _kill_on_close_job() if WINDOWS else None
+        if not WINDOWS:
+            _kill_leftover_server()
+        atexit.register(self.stop)  # also when the app ends without closing its window
 
     @property
     def url(self) -> str:
@@ -491,6 +582,8 @@ class Server:
         self.stop()
         if not cfg.ready():
             raise RuntimeError("The AI components are not installed yet.")
+        if not WINDOWS and Path(cfg.llama_server).parent == RUNTIME_DIR:
+            provide_engine_libs(RUNTIME_DIR)
         self.port, self.parallel = _free_port(), parallel
         cmd = [
             cfg.llama_server,
@@ -507,10 +600,17 @@ class Server:
         status("Loading the AI model…")
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self._log = SERVER_LOG.open("w", encoding="utf-8")
+        exe_dir = Path(cfg.llama_server).parent
         self.proc = subprocess.Popen(
             cmd, stdout=self._log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            cwd=str(Path(cfg.llama_server).parent), creationflags=NO_WINDOW,
+            cwd=str(exe_dir), creationflags=NO_WINDOW, env=child_env(None if WINDOWS else exe_dir),
+            start_new_session=not WINDOWS,
         )
+        if not WINDOWS:
+            try:
+                SERVER_PID.write_text(str(self.proc.pid))
+            except OSError:
+                pass
         if self._job:
             try:
                 ctypes.windll.kernel32.AssignProcessToJobObject(self._job, int(self.proc._handle))
@@ -524,9 +624,7 @@ class Server:
                 return
             if self.proc.poll() is not None:
                 self.stop()
-                raise RuntimeError("The AI engine could not start. Your graphics card may not have "
-                                   "enough free memory, or its driver may need an update.\n\n"
-                                   f"Details: {SERVER_LOG}")
+                raise RuntimeError(_engine_error(SERVER_LOG))
             if self.alive():
                 return
             time.sleep(0.5)
@@ -541,6 +639,8 @@ class Server:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
         self.proc = None
+        if not WINDOWS:
+            SERVER_PID.unlink(missing_ok=True)
         if self._log:
             self._log.close()
             self._log = None
